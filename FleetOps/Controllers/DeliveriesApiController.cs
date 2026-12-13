@@ -1,0 +1,189 @@
+using FleetOps.Dtos.Request;
+using FleetOps.Dtos.Response;
+using FleetOps.Models;
+using FleetOps.Security;
+using FleetOps.Services.Deliveries;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Mvc;
+using System.Security.Claims;
+
+namespace FleetOps.Controllers.Api;
+
+[ApiController]
+[Route("api/deliveries")]
+[Produces("application/json")]
+[Authorize(Roles = FleetRoles.StaffRoles)]
+public class DeliveriesApiController : ControllerBase
+{
+    private readonly IDeliveryService _deliveries;
+    private readonly IDeliveryPricing _pricing;
+
+    public DeliveriesApiController(
+        IDeliveryService deliveries,
+        IDeliveryPricing pricing)
+    {
+        _deliveries = deliveries;
+        _pricing = pricing;
+    }
+
+    private string CurrentUserId => User.FindFirstValue(ClaimTypes.NameIdentifier) ?? string.Empty;
+
+    [HttpGet]
+    [ProducesResponseType(typeof(List<DeliveryApiResponse>), StatusCodes.Status200OK)]
+    public async Task<ActionResult<List<DeliveryApiResponse>>> GetAll(
+        string? search, DeliveryStatus? status, int? customerId)
+    {
+        var deliveries = await _deliveries.GetFilteredAsync(search, status, customerId);
+        return deliveries.Select(ToResponse).ToList();
+    }
+
+    [HttpGet("{id:int}")]
+    [ProducesResponseType(typeof(DeliveryApiDetails), StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    public async Task<ActionResult<DeliveryApiDetails>> Get(int id)
+    {
+        var delivery = await _deliveries.GetByIdAsync(id);
+        if (delivery is null) return NotFound();
+
+        var assignment = delivery.Assignments
+            .Where(a => a.Status != AssignmentStatus.Cancelled)
+            .OrderByDescending(a => a.AssignedAt)
+            .FirstOrDefault();
+
+        return new DeliveryApiDetails
+        {
+            DeliveryId = delivery.DeliveryId,
+            CustomerId = delivery.CustomerId,
+            CustomerName = delivery.Customer?.FullName,
+            PickupAddress = delivery.PickupAddress,
+            DeliveryAddress = delivery.DeliveryAddress,
+            ScheduledDate = delivery.ScheduledDate,
+            DurationHours = delivery.DurationHours,
+            RequiredCapacity = delivery.RequiredCapacity,
+            Priority = delivery.Priority,
+            Status = delivery.Status,
+            CreatedAt = delivery.CreatedAt,
+            DeliveredAt = delivery.DeliveredAt,
+            Items = delivery.Items.Select(i => new DeliveryItemApiResponse
+            {
+                DeliveryItemId = i.DeliveryItemId,
+                ItemName = i.ItemName,
+                Quantity = i.Quantity,
+                UnitWeight = i.UnitWeight
+            }).ToList(),
+            Assignment = assignment is null ? null : new DeliveryAssignmentApiResponse
+            {
+                AssignmentId = assignment.AssignmentId,
+                VehicleId = assignment.VehicleId,
+                VehiclePlate = assignment.Vehicle?.PlateNumber,
+                DriverId = assignment.DriverId,
+                DriverName = assignment.Driver?.FullName,
+                Status = assignment.Status,
+                AssignedAt = assignment.AssignedAt
+            },
+            History = delivery.StatusHistory
+                .OrderBy(h => h.ChangedAt)
+                .Select(h => new DeliveryHistoryApiResponse
+                {
+                    PreviousStatus = h.PreviousStatus,
+                    NewStatus = h.NewStatus,
+                    ChangedAt = h.ChangedAt,
+                    Notes = h.Notes
+                }).ToList()
+        };
+    }
+
+    [HttpPost]
+    [ProducesResponseType(typeof(DeliveryApiResponse), StatusCodes.Status201Created)]
+    [ProducesResponseType(typeof(ValidationProblemDetails), StatusCodes.Status400BadRequest)]
+    public async Task<ActionResult<DeliveryApiResponse>> Create(DeliveryApiRequest input)
+    {
+        if (!await _deliveries.CustomerExistsAsync(input.CustomerId))
+            ModelState.AddModelError(nameof(DeliveryApiRequest.CustomerId), "Customer not found.");
+
+        if (input.Items is null || input.Items.Count == 0)
+            ModelState.AddModelError(nameof(DeliveryApiRequest.Items), "Add at least one item.");
+
+        if (DateOnly.FromDateTime(input.ScheduledDate) < FleetRules.Today)
+            ModelState.AddModelError(nameof(DeliveryApiRequest.ScheduledDate), "Choose today or a later date.");
+
+        var price = _pricing.PriceFor(input.Governorate);
+
+        if (price == null || price <= 0)
+            ModelState.AddModelError(nameof(DeliveryApiRequest.Governorate),
+                "This governorate has no price, so the delivery cannot be priced.");
+
+        if (!ModelState.IsValid) return ValidationProblem(ModelState);
+
+        var delivery = new Delivery
+        {
+            CustomerId = input.CustomerId,
+            PickupAddress = input.PickupAddress.Trim(),
+            DeliveryAddress = input.DeliveryAddress.Trim(),
+            ScheduledDate = input.ScheduledDate,
+            DurationHours = input.DurationHours,
+            RequiredCapacity = input.RequiredCapacity,
+            Priority = input.Priority,
+            Governorate = input.Governorate.Trim(),
+            TotalPrice = price,
+            Items = input.Items!.Select(i => new DeliveryItem
+            {
+                ItemName = i.ItemName.Trim(),
+                Quantity = i.Quantity,
+                UnitWeight = i.UnitWeight
+            }).ToList()
+        };
+
+        var id = await _deliveries.CreateAsync(delivery, CurrentUserId);
+
+        var created = await _deliveries.GetByIdAsync(id);
+        return CreatedAtAction(nameof(Get), new { id }, ToResponse(created!));
+    }
+
+    [HttpPost("{id:int}/status")]
+    [ProducesResponseType(StatusCodes.Status204NoContent)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    public async Task<IActionResult> ChangeStatus(int id, DeliveryStatusApiRequest input)
+    {
+        if (input.Status == DeliveryStatus.Assigned)
+            return BadRequest(new { message = "Assign a vehicle and driver through the assignments API." });
+
+        var error = await _deliveries.ChangeStatusAsync(id, input.Status, CurrentUserId, input.Notes);
+        if (error == "Delivery not found.") return NotFound();
+        if (error is not null) return BadRequest(new { message = error });
+
+        return NoContent();
+    }
+
+    [HttpPost("{id:int}/cancel")]
+    [ProducesResponseType(StatusCodes.Status204NoContent)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    public async Task<IActionResult> Cancel(int id, DeliveryCancelApiRequest input)
+    {
+        var error = await _deliveries.CancelAsync(id, CurrentUserId, input.Reason);
+        if (error == "Delivery not found.") return NotFound();
+        if (error is not null) return BadRequest(new { message = error });
+
+        return NoContent();
+    }
+
+    private static DeliveryApiResponse ToResponse(Delivery delivery) => new()
+    {
+        DeliveryId = delivery.DeliveryId,
+        CustomerId = delivery.CustomerId,
+        CustomerName = delivery.Customer?.FullName,
+        PickupAddress = delivery.PickupAddress,
+        DeliveryAddress = delivery.DeliveryAddress,
+        ScheduledDate = delivery.ScheduledDate,
+        DurationHours = delivery.DurationHours,
+        RequiredCapacity = delivery.RequiredCapacity,
+        Priority = delivery.Priority,
+        Status = delivery.Status,
+        Governorate = delivery.Governorate,
+        TotalPrice = delivery.TotalPrice,
+        CreatedAt = delivery.CreatedAt,
+        DeliveredAt = delivery.DeliveredAt
+    };
+}
